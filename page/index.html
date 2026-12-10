@@ -4,11 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>qoder-ssh</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=3.2.8">
   <script src="_magpie/bridge.js"></script>
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <script src="snapshot.js"></script>
-  <script src="app.js" defer></script>
+  <script src="model-manager.js?v=3.2.8" defer></script>
+  <script src="app.js?v=3.2.8" defer></script>
 </head>
 <body>
   <header>
@@ -54,14 +55,21 @@
     </p>
   </section>
 
+  <section id="model-manager" class="card model-manager" aria-label="服务器模型管理" hidden></section>
+
   <section class="card">
     <h2>隧道</h2>
     <p class="hint">在这台机器上建一条 <code>ssh -R</code>：远端 <code>127.0.0.1:23425</code> →
-      本机 <code>127.0.0.1:3426</code>（magpie 网关）。远端服务器据此访问模型，不依赖 Win11。</p>
+      本机 <code>127.0.0.1:3426</code>（magpie 网关）。使用此隧道时，本机与 magpie 网关须保持运行。</p>
     <div class="row">
       <label>服务器 <select id="tun-srv"></select></label>
       <label>远端端口 <input id="tun-rport" type="number" value="23425"></label>
       <label>本机端口 <input id="tun-lport" type="number" value="3426"></label>
+    </div>
+    <div class="row">
+      <label class="check"><input id="tun-strip" type="checkbox" checked>
+        上行只保留最新图片（历史图片替换为占位文本，显著减小请求体积）</label>
+      <label>保留张数 <input id="tun-strip-keep" type="number" min="0" max="20" value="1"></label>
     </div>
     <button id="tun-toggle" class="primary">启动隧道</button>
     <span id="tun-state" class="state"></span>
@@ -84,8 +92,7 @@
         <input id="log-file" placeholder="F:\Code\...\qoder-ssh\gw.log">
       </label>
     </div>
-    <p class="hint">隧道脚本用 <code>python gateway_bridge.py --log-file gw.log</code> 启动，日志才会落盘到这里。
-      本机可填绝对路径；不填则自动查找。</p>
+    <p class="hint">插件会自动记录桥接运行日志。本机可填绝对路径；不填则使用默认日志。</p>
     <pre id="log-view" class="log">（等待后端读取…）</pre>
     <div id="log-meta" class="hint"></div>
   </section>
@@ -146,8 +153,9 @@ qoderclicn -p --model "magpie/&lt;模型&gt;" "只回复两个字：通了"</cod
     <h2>说明</h2>
     <ul class="notes">
       <li><b>已连网关</b>：本机 magpie 的 <code>mgw</code> provider，模型名 <code>mgw/&lt;模型&gt;</code>。</li>
-      <li><b>一键配置</b>会在远端执行：装 qoderclicn（需远端有 npm）→ 写 <code>~/.qoder-cn/settings.json</code> 指向网关地址。</li>
-      <li><b>隧道不在这个插件里</b>：远端要能访问网关地址，仍需 <code>gateway_bridge.py</code> 之类的通道。</li>
+      <li><b>一键配置</b>会在远端执行：通过官方脚本安装 qoderclicn → 写 <code>~/.qoder-cn/settings.json</code> 指向网关地址。</li>
+      <li><b>管理模型</b>按服务器独立读取与应用网关模型；不会安装 CLI，不会改动其他 provider。远端需先配置网关 provider，并能访问网关地址。</li>
+      <li><b>隧道</b>可在本页启动或停止；使用本机网关时须保持本机在线，也可自行管理转发通道。</li>
     </ul>
   </section>
 

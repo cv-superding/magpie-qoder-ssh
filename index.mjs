@@ -15,14 +15,17 @@
 // 配置优先级：plugin options > 环境变量 > 默认值
 //   options: {"url":"http://<gateway-host>:3425","key":"magpie","servers":[...]}
 
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { probeServer, runRemote } from "./lib/ssh.mjs"
 import { readSecrets, removeSecret, secretPresence, setSecret } from "./lib/secrets.mjs"
-import { startTunnel, stopTunnel, tunnelState, stopAllTunnels } from "./lib/tunnel.mjs"
+import { startBridge, bridgeState, stopAllBridges } from "./lib/bridge.mjs"
+import { readRemoteModels, applyRemoteModels, initializeRemoteModels } from "./lib/models.mjs"
+import { createModelJobs } from "./lib/model-jobs.mjs"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SNAPSHOT_FILE = join(HERE, "page", "snapshot.js")
@@ -37,7 +40,9 @@ function stripSlash(u) {
   return String(u || "").replace(/\/+$/, "")
 }
 
+let hostConfigDir = null
 function magpieConfigDir() {
+  if (hostConfigDir) return hostConfigDir
   return process.env.XDG_CONFIG_HOME
     ? join(process.env.XDG_CONFIG_HOME, "magpie")
     : join(homedir(), ".config", "magpie")
@@ -57,11 +62,16 @@ function readOwnOptions() {
   }
 }
 
+let modelJobStates = {}
+let previousSnapshot = {}
 function writeSnapshot(data) {
   try {
+    // 进度快照只更新相关字段，不能暂时清掉模型草稿对应的回执或隧道状态。
+    const next = { ...previousSnapshot, ...data, modelStates: modelJobStates }
+    previousSnapshot = next
     writeFileSync(
       SNAPSHOT_FILE,
-      "window.__QODER_SSH_SNAPSHOT__ = " + JSON.stringify(data) + ";\n",
+      "window.__QODER_SSH_SNAPSHOT__ = " + JSON.stringify(next) + ";\n",
       "utf8"
     )
   } catch (e) {
@@ -236,83 +246,29 @@ async function deployQoderCli(srv, gatewayUrl, gatewayKey, onStep) {
   const INSTALL_URL = "https://static.qoder.com.cn/qoder-cli-cn/install.sh"
   let dl
   if (hasCurl) {
-    dl = `curl -fsSL ${INSTALL_URL} | bash`
+    dl = `curl -fsSL ${INSTALL_URL}`
   } else if (hasWget) {
-    dl = `wget -qO- ${INSTALL_URL} | bash`
+    dl = `wget -qO- ${INSTALL_URL}`
   } else {
-    dl = `python3 -c "import urllib.request,sys;sys.stdout.buffer.write(urllib.request.urlopen('${INSTALL_URL}',timeout=60).read())" | bash`
+    dl = `python3 -c "import urllib.request,sys;sys.stdout.buffer.write(urllib.request.urlopen('${INSTALL_URL}',timeout=60).read())"`
   }
-  const inst = await runRemote(srv, `${dl} 2>&1 | tail -12`, { timeoutMs: 300000 })
+  // 下载全部成功后再执行；分别保留下载和安装退出码，避免 bash/tail 掩盖失败。
+  const inst = await runRemote(srv, `script=$(${dl}) || exit $?\nprintf '%s\\n' "$script" | bash 2>&1`, { timeoutMs: 300000 })
   report("install", inst.ok, (inst.out || inst.err).slice(-500))
 
-  // 3. 写 settings.json（providers 指向网关）
-  //    必须写全 capabilities / contextWindow：只给 model+displayName 时，
-  //    qoder 界面会显示「不可调思考档位」「上下文 128k」。
-  //    这些信息网关 /v1/models 都给了（context_window / reasoning_levels /
-  //    modalities / tool_call），照搬即可。
-  const settingsPy = [
-    "import json,os,urllib.request",
-    "p=os.path.expanduser('~/.qoder-cn/settings.json')",
-    "os.makedirs(os.path.dirname(p),exist_ok=True)",
-    "d={}",
-    "d=json.load(open(p)) if os.path.exists(p) else {}",
-    "raw=[]",
-    "try:",
-    `    r=urllib.request.urlopen('${gatewayUrl}/v1/models',timeout=20)`,
-    "    raw=json.loads(r.read()).get('data',[])",
-    "except Exception as e:",
-    "    print('WARN models fetch failed:',e)",
-    "def to_qoder(m):",
-    "    lv=m.get('reasoning_levels') or [x.get('effort') for x in (m.get('supported_reasoning_levels') or []) if x.get('effort')]",
-    "    inp=(m.get('modalities') or {}).get('input') or []",
-    "    return {",
-    "        'model': m.get('id',''),",
-    "        'displayName': m.get('magpie_label') or m.get('display_name') or m.get('id',''),",
-    "        'contextWindow': int(m.get('context_window') or m.get('context_length') or 128000),",
-    "        'capabilities': {",
-    "            'thinking': {",
-    "                'modes': ['enabled'] if m.get('reasoning') else [],",
-    "                'requiresBudgetForEnabled': False,",
-    "                'supportedEffortLevels': lv,",
-    "                'supportsEffort': bool(m.get('reasoning') and lv),",
-    "            },",
-    "            'tools': bool(m.get('tool_call')),",
-    "            'vision': 'image' in inp,",
-    "        },",
-    "    }",
-    "models=[to_qoder(m) for m in raw if m.get('id')]",
-    "ids=[m['model'] for m in models]",
-    `prefer=[i for i in ids if not i.startswith('mgw/')]`,
-    "chosen=(prefer or ids or [''])[0]",
-    "prov=d.setdefault('providers',{}).setdefault('magpie',{})",
-    "prov.update({'type':'openai-compatible','protocol':'openai','authType':'bearer',",
-    `  'baseUrl':'${gatewayUrl}/v1','apiKey':'${gatewayKey}','displayName':'magpie',`,
-    "  'model':chosen,'models':models})",
-    "if chosen:",
-    "    d.setdefault('model',{})['name']='magpie/'+chosen",
-    "    got=next((m for m in models if m['model']==chosen),None)",
-    "    if got:",
-    "        lv2=(got['capabilities']['thinking'] or {}).get('supportedEffortLevels') or []",
-    "        e={'contextWindow':got['contextWindow']}",
-    "        if lv2: e['reasoning']={'enabled':True,'effort':lv2[-1]}",
-    "        d['model'].setdefault('preferences',{})['magpie/'+chosen]=e",
-    "d.setdefault('ui',{})['language']='zh-CN'",
-    "json.dump(d,open(p,'w'),ensure_ascii=False,indent=2)",
-    "print('WROTE',p,'models',len(models),'chosen',chosen)",
-  ].join("\n")
-
-  const b64 = Buffer.from(settingsPy).toString("base64")
-  const cfg = await runRemote(
-    srv,
-    `python3 -c "import base64;exec(base64.b64decode('${b64}'))" 2>&1`,
-    { timeoutMs: 30000 }
-  )
-  report("settings", cfg.ok, (cfg.out || cfg.err).slice(-200))
+  // 3. 初始化网关配置：复用安全写入器，已有模型与有效默认不被重配覆盖。
+  // 目录读取失败必须停止，不能把空列表写回；写入前备份并原子替换。
+  if (!inst.ok) return { ok: false, steps }
+  const cfg = await initializeRemoteModels(srv, { gatewayUrl, gatewayKey })
+  report("settings", cfg.ok, cfg.ok
+    ? `模型 ${cfg.configured?.length || 0} 个${cfg.backup ? "；备份 " + cfg.backup : "；已有配置保留"}`
+    : (cfg.error || "安全写入未完成"))
+  if (!cfg.ok) return { ok: false, steps }
 
   // 4. 验证版本
   const ver = await runRemote(
     srv,
-    "export PATH=\"$HOME/.local/bin:$PATH\"; (qoderclicn --version || qodercn --version) 2>&1 | head -1",
+    "export PATH=\"$HOME/.local/bin:$PATH\"; (qoderclicn --version || qodercn --version) 2>&1",
     { timeoutMs: 40000 }
   )
   report("verify", ver.ok, (ver.out || ver.err).slice(-160))
@@ -327,13 +283,36 @@ const lastStatus = {}
 let deployProgress = null
 // 检测结果按服务器 id 存，并落盘 —— host 重启（改插件、magpie 重载）后仍在
 let lastTests = {}
+let lastDeploys = {}
 let workerBusy = false
-// 已处理的任务戳：和检测结果一起落盘。
-// 不能用「进程启动时间」过滤——magpie 的 plugin host 是懒加载的，
-// 启动时刻可能晚于用户提交任务的时间，会把真实任务误判成历史任务。
+let taskStateError = ""
+// 消费记录先落盘再操作远端，宿主重启后也不会自动重放部署。
+// 历史数字时间戳仍识别；新记录同时包含服务器和 requestId。
 let seenTestMarks = []
 let seenDeployMarks = []
-const seenSecrets = new Set()
+const lastSecretMarks = new Map()
+const lastRemovedSecrets = new Set()
+let activeBridgeKey = ""
+let bridgeAttempt = null
+
+function taskMark(job) {
+  if (!job || typeof job.id !== "string" || !job.id || job.at == null || job.at === "" || !Number.isFinite(Number(job.at))) return null
+  return JSON.stringify([String(job.id || ""), Number(job.at), String(job.requestId || "")])
+}
+
+function nextUnseenTask(queue, seen) {
+  if (!Array.isArray(queue)) return null
+  return queue.find((job) => {
+    const mark = taskMark(job)
+    // Numeric timestamps were persisted by previous releases; keep honoring them.
+    return mark !== null && !seen.includes(mark) && !seen.includes(Number(job.at))
+  }) || null
+}
+
+function rememberTask(seen, job) {
+  const mark = taskMark(job)
+  if (mark !== null && !seen.includes(mark)) seen.push(mark)
+}
 
 const TESTS_FILE = () => join(magpieConfigDir(), "qoder-ssh-tests.json")
 
@@ -342,31 +321,156 @@ function loadTests() {
     const p = TESTS_FILE()
     if (existsSync(p)) {
       const d = JSON.parse(readFileSync(p, "utf8"))
-      if (d && typeof d === "object") {
-        lastTests = d.tests || {}
-        seenTestMarks = Array.isArray(d.seenTests) ? d.seenTests : []
-        seenDeployMarks = Array.isArray(d.seenDeploys) ? d.seenDeploys : []
+      const object = value => value && typeof value === "object" && !Array.isArray(value)
+      if (!object(d) || !object(d.tests) || !Array.isArray(d.seenTests) || !Array.isArray(d.seenDeploys) || (d.deploys !== undefined && !object(d.deploys))) {
+        throw new Error("invalid task ledger")
+      }
+      lastTests = d.tests
+      lastDeploys = d.deploys || {}
+      seenTestMarks = d.seenTests
+      seenDeployMarks = d.seenDeploys
+      // 启动时的 pending 仅说明原任务曾经开始，远端结果需重新检测。
+      for (const [kind, results] of [["test", lastTests], ["deploy", lastDeploys]]) {
+        for (const result of Object.values(results)) {
+          if (result && result.status === "running") {
+            result.status = "error"; result.ok = false; result.at = Date.now()
+            if (kind === "test") result.checks = [{ name: "任务中断", ok: false, detail: "上次检测已中断，请重新检测" }]
+            else result.steps = [{ step: "interrupted", ok: false, detail: "上次部署结果未确认，请先检测远端状态；此请求不会自动重放" }]
+          }
+        }
       }
     }
-  } catch {}
+    taskStateError = ""
+    return true
+  } catch {
+    taskStateError = "检测/部署记录读取失败，任务已暂停；请核查 qoder-ssh-tests.json 后重试"
+    return false
+  }
 }
 
 function saveTests() {
+  const file = TESTS_FILE(), tmp = file + ".tmp"
   try {
-    writeFileSync(
-      TESTS_FILE(),
-      JSON.stringify(
-        { tests: lastTests, seenTests: seenTestMarks.slice(-50), seenDeploys: seenDeployMarks.slice(-50) },
-        null, 2
-      ),
-      "utf8"
-    )
-  } catch {}
+    mkdirSync(dirname(file), { recursive: true })
+    // 不能仅保留最后50项，否则旧队列在重启后会再次执行。
+    writeFileSync(tmp, JSON.stringify({ tests: lastTests, deploys: lastDeploys, seenTests: seenTestMarks, seenDeploys: seenDeployMarks }, null, 2), { encoding: "utf8", mode: 0o600 })
+    renameSync(tmp, file)
+    taskStateError = ""
+  } catch (error) {
+    try { rmSync(tmp, { force: true }) } catch {}
+    taskStateError = "检测/部署记录写入失败，任务已暂停；请核查存储后重试"
+    throw error
+  }
+}
+
+function beginTask(kind, job) {
+  const results = kind === "test" ? lastTests : lastDeploys
+  const seen = kind === "test" ? seenTestMarks : seenDeployMarks
+  const before = results[job.id], count = seen.length
+  rememberTask(seen, job)
+  results[job.id] = { id: job.id, requestAt: job.at, requestId: job.requestId, at: Date.now(), status: "running", ok: null }
+  try { saveTests() } catch (error) {
+    seen.length = count
+    if (before === undefined) delete results[job.id]
+    else results[job.id] = before
+    throw error
+  }
+}
+
+function latestResult(results) {
+  return Object.values(results).filter(result => result && result.status !== "running").sort((a, b) => (b.at || 0) - (a.at || 0))[0] || null
+}
+
+// options 写入会触发宿主重载；依赖远端回环网关的任务先恢复桥接，再消费收据。
+function usesSelectedBridge(opts) {
+  if (!opts.tunnel?.enabled || !opts.tunnel.serverId) return false
+  const value = stripSlash(opts.deployUrl || opts.url || ENV_BASE)
+  const match = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?(?:\/|$)/i.exec(value)
+  if (!match) return false
+  const port = Number(match[2]) || (value.startsWith("https:") ? 443 : 80)
+  return port === (Number(opts.tunnel.remotePort) || 23426)
+}
+
+function maintainBridge(opts, servers, secrets) {
+  const tcfg = opts.tunnel
+  if (!tcfg?.enabled || !tcfg.serverId) {
+    if (activeBridgeKey || bridgeAttempt) stopAllBridges()
+    activeBridgeKey = ""; bridgeAttempt = null
+    return null
+  }
+  const srvDef = servers.find(s => s.id === tcfg.serverId)
+  const pwd = srvDef ? (secrets[srvDef.id] || {}).password : ""
+  const ports = { remotePort: Number(tcfg.remotePort) || 23426, localPort: Number(tcfg.localPort) || 3425 }
+  if (!srvDef || !pwd) {
+    stopAllBridges(); activeBridgeKey = ""; bridgeAttempt = null
+    return { running: false, id: tcfg.serverId, ...ports, error: srvDef ? "未设置密码" : "服务器不存在" }
+  }
+  const srv = { id: srvDef.id, host: srvDef.host, port: srvDef.port || 22, user: srvDef.user, password: pwd }
+  const bridgeOptions = {
+    ...ports, logFile: resolveLogFile(opts), apiKey: opts.key || undefined, model: opts.model || undefined,
+    stripImages: opts.stripImages !== false,
+    stripKeep: Number.isFinite(Number(opts.stripKeep)) ? Math.max(0, Math.trunc(Number(opts.stripKeep))) : 1,
+  }
+  // 键只覆盖「隧道身份」。模型/密钥/图片裁剪参数变了都不该重建隧道：
+  // 每轮轮询只要 key 抖动一次，就会 stopAllBridges 把在途会话掐断。
+  const key = createHash("sha256").update(JSON.stringify([
+    srv.host, srv.port || 22, srv.user, srv.password ? srv.password.length : 0,
+    ports.remotePort, ports.localPort,
+  ])).digest("hex")
+  if (key !== activeBridgeKey) {
+    stopAllBridges(); activeBridgeKey = key; bridgeAttempt = null
+  }
+  let current = bridgeState(srvDef.id)
+  if (!current.running && !current.starting) {
+    // 失败状态留到下轮供等待任务领取明确回执，再按节流重试桥接。
+    if (bridgeAttempt?.result?.running === false && Date.now() < bridgeAttempt.retryAt) current = bridgeAttempt.result
+    else {
+      if (!bridgeAttempt?.pending) {
+        const attempt = { pending: true, result: null }
+        bridgeAttempt = attempt
+        const publish = result => {
+          attempt.pending = false; attempt.result = result; attempt.retryAt = Date.now() + 15000
+          if (bridgeAttempt !== attempt || activeBridgeKey !== key) return
+          writeSnapshot({ at: Date.now(), tunnel: { ...result, id: srvDef.id, name: srvDef.name || srvDef.id, ...ports } })
+        }
+        Promise.resolve().then(() => {
+          if (bridgeAttempt !== attempt || activeBridgeKey !== key) return { running: false }
+          return startBridge(srvDef.id, srv, bridgeOptions)
+        }).then(publish, error => publish({ running: false, error: "桥接启动失败: " + String(error?.message || error).slice(0, 240) }))
+      }
+      current = { running: false, starting: true, ...ports }
+    }
+  }
+  return { ...current, id: srvDef.id, name: srvDef.name || srvDef.id, ...ports }
 }
 
 function startWorker(client) {
   if (timer) return
+  hostConfigDir = client && typeof client.directory === "string" ? client.directory : null
   loadTests()
+  let modelJobs = null
+  let modelJobsError = ""
+  let bridgeDependency = null
+  const dependencyError = id => bridgeDependency && bridgeDependency.id === id && !bridgeDependency.running
+    ? "网关桥接尚未就绪：" + (bridgeDependency.error || "等待超时，请确认隧道恢复后重新操作") : ""
+  const modelStateFile = join(client && typeof client.directory === "string" ? client.directory : magpieConfigDir(), "qoder-ssh-models.json")
+  try {
+    modelJobs = createModelJobs({
+      file: modelStateFile,
+      read: (srv, connection) => dependencyError(srv.id)
+        ? { ok: false, error: dependencyError(srv.id) } : readRemoteModels(srv, connection),
+      apply: (srv, job, connection) => dependencyError(srv.id)
+        ? { ok: false, error: dependencyError(srv.id) } : applyRemoteModels(srv, job, connection),
+      onChange: (states) => {
+        modelJobStates = states
+        writeSnapshot({ at: Date.now() })
+      },
+    })
+    modelJobStates = modelJobs.states()
+  } catch (e) {
+    modelJobsError = "模型任务状态无法读取，已禁止模型写入；请先核查 qoder-ssh-models.json"
+    console.error("qoder-ssh:", modelJobsError)
+  }
   console.log("qoder-ssh: worker started")
 
   timer = setInterval(async () => {
@@ -375,21 +479,70 @@ function startWorker(client) {
     workerBusy = true
     try {
       const opts = readOwnOptions()
-      const servers = Array.isArray(opts.servers) ? opts.servers : []
-      const secrets = readSecrets(client)
-      const ids = servers.map((s) => s.id)
-
-      // 页面提交的新密码：写进 600 文件后，从 options 里清掉（下次 set 时覆盖）
-      if (opts.pendingSecret && opts.pendingSecret.id) {
-        const sk = opts.pendingSecret.id + "|" + (opts.pendingSecret.password || "")
-        if (!seenSecrets.has(sk)) {
-          seenSecrets.add(sk)
-          setSecret(client, opts.pendingSecret.id, opts.pendingSecret.password || "")
+      const servers = Array.isArray(opts.servers) ? opts.servers.filter(s => s && typeof s.id === "string" && s.id) : []
+      if (taskStateError) loadTests()
+      // 每个服务器保留最新一次凭据变更，连续增删不会覆盖尚未消费的单槽。
+      // 兼容旧页面；保存成功后才缓存指纹，且在取本轮凭据快照之前完成全部写入。
+      const pendingSecrets = new Map()
+      for (const pending of [...(Array.isArray(opts.pendingSecrets) ? opts.pendingSecrets : []), opts.pendingSecret]) {
+        if (pending && servers.some(s => s.id === pending.id)) pendingSecrets.set(pending.id, pending)
+      }
+      for (const id of lastSecretMarks.keys()) if (!pendingSecrets.has(id)) lastSecretMarks.delete(id)
+      for (const pending of pendingSecrets.values()) {
+        const mark = createHash("sha256").update(JSON.stringify([pending.id, pending.password || "", pending.at || ""])).digest("hex")
+        if (mark !== lastSecretMarks.get(pending.id)) {
+          setSecret(client, pending.id, pending.password || "")
+          lastSecretMarks.set(pending.id, mark)
+          lastProbeAt = 0
         }
       }
-      // 页面删服务器时一并清密码
-      if (opts.removeSecret) {
-        removeSecret(client, opts.removeSecret)
+      const removed = new Set([...(Array.isArray(opts.removeSecrets) ? opts.removeSecrets : []), opts.removeSecret]
+        .filter(id => typeof id === "string" && id && !servers.some(s => s.id === id)))
+      for (const id of lastRemovedSecrets) if (!removed.has(id)) lastRemovedSecrets.delete(id)
+      for (const id of removed) {
+        if (!lastRemovedSecrets.has(id)) {
+          removeSecret(client, id)
+          lastRemovedSecrets.add(id)
+        }
+      }
+      const secrets = readSecrets(client)
+      const ids = servers.map((s) => s.id)
+      const modelConnection = {
+        gatewayUrl: stripSlash(opts.deployUrl || opts.url || ENV_BASE),
+        gatewayKey: opts.deployKey || opts.key || ENV_KEY,
+      }
+      const needsBridge = usesSelectedBridge(opts)
+      const maintainEarly = needsBridge || (!opts.tunnel?.enabled && (activeBridgeKey || bridgeAttempt))
+      let tunnel = maintainEarly ? maintainBridge(opts, servers, secrets) : null
+      bridgeDependency = needsBridge ? tunnel : null
+      // 等待只延迟任务消费，worker 仍处理关闭/切换；超过75秒给出关联错误回执。
+      const waitingForBridge = job => bridgeDependency?.starting && bridgeDependency.id === job?.id
+        && Number.isFinite(Number(job.at)) && Date.now() - Number(job.at) < 75000
+      writeSnapshot({
+        at: Date.now(),
+        ...(maintainEarly ? { tunnel } : {}),
+        servers: servers.filter(Boolean).map((s) => ({ id: s.id, name: s.name || s.id, host: s.host, port: s.port || 22, user: s.user })),
+        status: lastStatus, hasSecret: secretPresence(client, ids), testResults: lastTests,
+        testResult: latestResult(lastTests), deployResults: lastDeploys, deployResult: latestResult(lastDeploys),
+        taskStateError, modelTaskError: modelJobsError,
+        gateway: { url: stripSlash(opts.url || ENV_BASE), keySet: !!(opts.key || ENV_KEY), deployUrl: modelConnection.gatewayUrl, deployKeySet: !!modelConnection.gatewayKey },
+      })
+      // 模型操作独立消费；本机桥接作为前置依赖恢复，其余服务器无需等待。
+      // 所有 queue 条目按 requestId 消费，收据落独立文件，不回写 plugins.json。
+      if (modelJobs) {
+        try {
+          const modelQueue = Array.isArray(opts.modelQueue) ? opts.modelQueue.filter(job => !waitingForBridge(job)) : opts.modelQueue
+          const processed = await modelJobs.process(modelQueue, servers.filter(Boolean).map((s) => ({
+            ...s, password: (secrets[s.id] || {}).password,
+          })), modelConnection)
+          modelJobsError = ""
+          writeSnapshot({ modelTaskError: "" })
+          if (processed) return
+        } catch {
+          modelJobsError = "模型任务状态或互斥暂被占用，未确认写入；请重试读取并核查任务状态文件"
+          writeSnapshot({ modelTaskError: modelJobsError })
+          // 模型通道失败不应阻断既有检测、部署和隧道维护。
+        }
       }
 
       const status = {}
@@ -413,25 +566,29 @@ function startWorker(client) {
           }
         }
       }
-      Object.assign(status, lastStatus)
-      // 清掉已删除服务器的旧状态
+      // 清掉已删除服务器的旧状态后再生成本轮副本。
       for (const k of Object.keys(lastStatus)) {
-        if (!servers.some((s) => s && s.id === k)) delete lastStatus[k]
+        if (!servers.some((s) => s.id === k)) delete lastStatus[k]
       }
+      Object.assign(status, lastStatus)
 
       // 测试队列：页面点「测试」写进来的 —— 立即深度检测一台
-      let testResult = null
+      let testResult = latestResult(lastTests)
       const tq = Array.isArray(opts.testQueue) ? opts.testQueue : []
-      if (tq.length && !seenTestMarks.includes(tq[0].at)) {
-        const job = tq[0]
-        seenTestMarks.push(job.at)
+      const testJob = !taskStateError && nextUnseenTask(tq.filter(job => !waitingForBridge(job)), seenTestMarks)
+      if (testJob) {
+        const job = testJob
+        beginTask("test", job)
+        testResult = null
         const srvDef = servers.find((s) => s && s.id === job.id)
         if (srvDef) {
           const srv = {
             host: srvDef.host, port: srvDef.port || 22, user: srvDef.user,
             password: (secrets[srvDef.id] || {}).password,
           }
-          if (srv.password) {
+          if (dependencyError(job.id)) {
+            testResult = { id: job.id, name: srvDef.name || srvDef.id, at: Date.now(), ok: false, checks: [{ name: "网关桥接", ok: false, detail: dependencyError(job.id) }] }
+          } else if (srv.password) {
             console.log(`qoder-ssh: testing ${srvDef.name || srvDef.id}`)
             try {
               testResult = {
@@ -445,46 +602,49 @@ function startWorker(client) {
               }
             } catch (e) {
               testResult = {
-                id: job.id, name: srvDef.name || srvDef.id, at: Date.now(), ok: false,
+                id: job.id, name: srvDef.name || srvDef.id, requestAt: job.at, at: Date.now(), ok: false,
                 checks: [{ name: "测试异常", ok: false, detail: String(e && e.message).slice(0, 240) }],
               }
             }
           } else {
             testResult = {
-              id: job.id, at: Date.now(), ok: false,
+              id: job.id, requestAt: job.at, at: Date.now(), ok: false,
               checks: [{ name: "密码", ok: false, detail: "未设置密码" }],
             }
           }
-          // 按服务器 id 存一份，页面据此决定该行显示「检测」还是「配置」
-          if (testResult) {
-            lastTests[job.id] = testResult
-            saveTests()
-          }
+        } else {
+          testResult = { id: job.id, at: Date.now(), ok: false, checks: [{ name: "服务器", ok: false, detail: "服务器已删除" }] }
         }
-        // 注意：**不要写回 plugins.json**。
-        // 曾经在这里把 testQueue 清空写回文件，magpie 监听到配置变化就重载 plugin host，
-        // 正在跑的测试被打断、队列又没清干净 → 无限重启。改用内存去重（seenTests）。
+        Object.assign(testResult, { requestAt: job.at, requestId: job.requestId, status: testResult.ok ? "ready" : "error" })
+        lastTests[job.id] = testResult
+        saveTests()
+        // 回执写独立文件，避免改 plugins.json 触发宿主重载。
       }
 
       // 部署队列：页面点「配置 qoderclicn」写进来的
-      let deployResult = null
+      let deployResult = latestResult(lastDeploys)
       const queue = Array.isArray(opts.deployQueue) ? opts.deployQueue : []
-      if (queue.length && !seenDeployMarks.includes(queue[0].at)) {
-        const job = queue[0]
-        seenDeployMarks.push(job.at)
+      const deployJob = !taskStateError && nextUnseenTask(queue.filter(job => !waitingForBridge(job)), seenDeployMarks)
+      if (deployJob) {
+        const job = deployJob
+        beginTask("deploy", job)
+        deployResult = null
         const srvDef = servers.find((s) => s && s.id === job.id)
         if (srvDef) {
           const srv = {
             host: srvDef.host, port: srvDef.port || 22, user: srvDef.user,
             password: (secrets[srvDef.id] || {}).password,
           }
-          if (srv.password) {
+          if (dependencyError(job.id)) {
+            deployResult = { id: job.id, name: srvDef.name || srvDef.id, at: Date.now(), ok: false, steps: [{ step: "bridge", ok: false, detail: dependencyError(job.id) }] }
+          } else if (srv.password) {
             console.log(`qoder-ssh: deploying qoderclicn to ${srvDef.name || srvDef.id}`)
             // 进度：每完成一步就立刻写快照，页面 5 秒轮询能看到推进
             deployProgress = {
-              id: job.id, name: srvDef.name || srvDef.id,
+              id: job.id, name: srvDef.name || srvDef.id, requestAt: job.at, requestId: job.requestId,
               index: 0, total: 4, step: "准备中", ok: null, at: Date.now(),
             }
+            writeSnapshot({ deploying: deployProgress })
             try {
               deployResult = {
                 id: job.id,
@@ -496,7 +656,7 @@ function startWorker(client) {
                   opts.deployKey || opts.key || ENV_KEY,
                   (p) => {
                     deployProgress = {
-                      id: job.id, name: srvDef.name || srvDef.id,
+                      id: job.id, name: srvDef.name || srvDef.id, requestAt: job.at, requestId: job.requestId,
                       index: p.index, total: p.total, step: p.step, ok: p.ok, at: Date.now(),
                     }
                     writeSnapshot({
@@ -528,51 +688,18 @@ function startWorker(client) {
             deployResult = { id: job.id, at: Date.now(), ok: false, steps: [{ step: "auth", ok: false, detail: "未设置密码" }] }
           }
         }
-        // 同样不写回 plugins.json（会触发 magpie 重载 host，打断部署）。靠 seenDeploys 去重。
+        if (!deployResult) deployResult = { id: job.id, ok: false, steps: [{ step: "server", ok: false, detail: "服务器已删除" }] }
+        Object.assign(deployResult, { at: Date.now(), requestAt: job.at, requestId: job.requestId, status: deployResult.ok ? "ready" : "error" })
+        lastDeploys[job.id] = deployResult
+        saveTests()
+        writeSnapshot({ deploying: null, deployResult, deployResults: lastDeploys })
       }
 
-      // ── 隧道：options.tunnel.enabled 时维持一条 ssh -R ──
-      let tunnel = null
-      const tcfg = opts.tunnel
-      if (tcfg && tcfg.enabled && tcfg.serverId) {
-        const srvDef = servers.find((s) => s && s.id === tcfg.serverId)
-        const pwd = srvDef ? (secrets[srvDef.id] || {}).password : ""
-        if (srvDef && pwd) {
-          const st = tunnelState(srvDef.id)
-          if (st.running) {
-            tunnel = { ...st, id: srvDef.id, name: srvDef.name || srvDef.id }
-          } else {
-            // 先看远端端口是不是已经有隧道（比如上一任 host 留下的）
-            const remotePort = Number(tcfg.remotePort) || 23425
-            const probe = await runRemote(
-              srvDef,
-              `python3 -c "import socket;s=socket.socket();s.settimeout(3);` +
-                `s.connect(('127.0.0.1',${remotePort}));s.close();print('UP')" 2>/dev/null || echo DOWN`,
-              { timeoutMs: 20000 }
-            )
-            if (probe.ok && /UP/.test(probe.out)) {
-              tunnel = {
-                id: srvDef.id, name: srvDef.name || srvDef.id, running: true,
-                external: true, remotePort, localPort: Number(tcfg.localPort) || 3426,
-              }
-            } else {
-              const started = startTunnel(
-                { id: srvDef.id, host: srvDef.host, port: srvDef.port, user: srvDef.user, password: pwd },
-                {
-                  remotePort,
-                  localPort: Number(tcfg.localPort) || 3426,
-                  logFile: resolveLogFile(opts),
-                }
-              )
-              tunnel = { ...started, id: srvDef.id, name: srvDef.name || srvDef.id }
-            }
-          }
-        } else {
-          tunnel = { running: false, id: tcfg.serverId, error: srvDef ? "未设置密码" : "服务器不存在" }
-        }
-      } else {
-        // 关了开关：停掉本插件起的隧道
-        for (const s of servers) stopTunnel(s.id)
+      // 前置依赖已在消费任务前维护；其余桥接保持普通轮询维护。
+      if (!maintainEarly) tunnel = maintainBridge(opts, servers, secrets)
+      else if (tunnel?.starting) {
+        const current = bridgeState(tunnel.id)
+        if (current.running) tunnel = { ...tunnel, ...current }
       }
 
       writeSnapshot({
@@ -583,10 +710,12 @@ function startWorker(client) {
         status,
         hasSecret: secretPresence(client, ids),
         deployResult,
+        deployResults: lastDeploys,
         deploying: deployProgress,
         tunnel,
         testResult,
         testResults: lastTests,
+        taskStateError,
         log: readTail(resolveLogFile(opts), Number(opts.logLines) || 30),
         gateway: {
           url: stripSlash(opts.url || ENV_BASE),
@@ -597,13 +726,19 @@ function startWorker(client) {
       })
     } catch (e) {
       console.error("qoder-ssh worker:", e && e.message)
+      writeSnapshot({ at: Date.now(), taskStateError, deploying: deployProgress, testResults: lastTests, deployResults: lastDeploys })
     } finally {
       workerBusy = false
     }
   }, 5000)
 
   // 进程退出时清掉
-  const stop = () => { if (timer) { clearInterval(timer); timer = null } }
+  const stop = () => {
+    if (timer) { clearInterval(timer); timer = null }
+    stopAllBridges()
+    activeBridgeKey = ""
+    bridgeAttempt = null
+  }
   process.once("exit", stop)
   process.once("SIGTERM", () => { stop(); process.exit(0) })
 }

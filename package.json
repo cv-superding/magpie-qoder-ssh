@@ -1,7 +1,10 @@
 {
   "name": "qoder-ssh",
-  "version": "3.0.4",
-  "description": "magpie plugin: manage SSH servers, check and deploy qoderclicn, and run an ssh -R tunnel",
+  "version": "3.3.7",
+  "scripts": {
+    "test": "node test/run-tests.mjs"
+  },
+  "description": "magpie plugin: manage SSH servers and per-server Qoder models with safe updates and SSH tunnels",
   "type": "module",
   "main": "./index.mjs",
   "files": [
@@ -9,13 +12,23 @@
     "agent.mjs",
     "lib/secrets.mjs",
     "lib/tunnel.mjs",
+    "lib/bridge.mjs",
+    "lib/gateway_bridge.py",
+    "lib/gateway_image_strip.py",
     "lib/ssh.mjs",
+    "lib/models.mjs",
+    "lib/model-jobs.mjs",
+    "lib/remote-models.py",
+    "page/model-manager.js",
     "page/index.html",
     "page/app.js",
     "page/style.css",
     "page/snapshot.js",
     "README.md",
-    "docs/assets"
+    "docs/assets",
+    "test",
+    "!test/__pycache__",
+    "!test/**/*.pyc"
   ],
   "keywords": [
     "opencode",
