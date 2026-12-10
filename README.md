@@ -19,6 +19,13 @@
 
 若只是想把网关接进 magpie 给 agent 用，装 [magpie-gateway](https://github.com/cv-superding/magpie-gateway) 即可，不需要本插件。
 
+## 3.3.8 探测修复
+
+- 状态探测不再每 18 秒执行一次 `qoderclicn --version`。版本按远端二进制的 mtime+size 缓存，只在首次检测或升级后刷新一次；版本探测使用临时 `--config-dir`，不在 `~/.qoder-cn/logs/runs` 留下探针 run。
+- 修复前远端每 20 秒新增一个约 2 KB 的 `--version` run 目录，长期累积到 3 万+；该目录洪水与 UMID 无关，也不是外部进程拉起 CLI。
+- 升级只停止新增，不会自动删除历史探针目录；本次已在远端清理 31,567 个 `--version` 目录（约 83 MB），保留 268 个真实任务 run。
+- 另外：远端 Qoder CLI 的 UMID machine token 在容器环境取不到时会在每次启动时等待约 12–20 秒，并周期性打 `[umid] identity.unavailable`。使用本插件 + 自建网关时可在远端 shell 设置 `QODERCN_DISABLE_UMID_REPORT=1` 跳过该等待（不影响本地 magpie 网关的 API key 调用）。
+
 ## 3.3.4 传输修复
 
 - 远端请求半关闭仅关闭上传方向，继续接收响应，避免提前清理连接。

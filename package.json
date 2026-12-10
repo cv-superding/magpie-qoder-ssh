@@ -1,6 +1,6 @@
 {
   "name": "qoder-ssh",
-  "version": "3.3.7",
+  "version": "3.3.8",
   "scripts": {
     "test": "node test/run-tests.mjs"
   },

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applyRemoteModels, initializeRemoteModels, readRemoteModels } from '../lib/models.mjs'
@@ -10,14 +10,36 @@ import { applyRemoteModels, initializeRemoteModels, readRemoteModels } from '../
 const python = process.env.QODER_TEST_PYTHON || 'python3'
 const marker = '__QODER_MODELS__'
 
+// Windows 上测试需要 Git Bash 来同时提供 bash 语义和 Windows Python 路径。
+// PortableGit 的版本目录会随环境升级（1.2.0 -> 1.3.0），不能写死。
+function resolveBash() {
+  if (process.platform !== 'win32') return 'bash'
+  if (process.env.QODER_TEST_BASH) return process.env.QODER_TEST_BASH
+  const home = process.env.USERPROFILE || process.env.HOME || ''
+  const versions = join(home, '.workbuddy', 'binaries', 'PortableGit', 'versions')
+  const candidates = []
+  try {
+    for (const name of readdirSync(versions)) {
+      if (name === 'current') continue
+      candidates.push({ name, path: join(versions, name, 'usr', 'bin', 'bash.exe') })
+    }
+  } catch {}
+  candidates.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }))
+  for (const candidate of candidates) if (existsSync(candidate.path)) return candidate.path
+  for (const fallback of ['C:/Program Files/Git/bin/bash.exe', 'C:/Program Files/Git/usr/bin/bash.exe']) {
+    if (existsSync(fallback)) return fallback
+  }
+  return 'bash'
+}
+
+const bash = resolveBash()
+
 function localRunner(home) {
   return async (_srv, command, { timeoutMs, stdin } = {}) => {
     assert.ok(timeoutMs > 0)
     const localCommand = command.replace(/^python3(?=\s)/, `'${python}'`)
     return await new Promise((resolve, reject) => {
-      const shell = process.platform === 'win32'
-        ? 'C:/Users/29436/.workbuddy/binaries/PortableGit/versions/1.2.0/usr/bin/bash.exe' : 'bash'
-      const child = spawn(shell, ['-s'], {
+      const child = spawn(bash, ['-s'], {
         env: { ...process.env, HOME: home, USERPROFILE: home },
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
