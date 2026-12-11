@@ -80,6 +80,38 @@ function writeSnapshot(data) {
 }
 
 // ── 读日志文件的最后 N 行（只从尾部读，不整文件加载） ────────────────────
+const lineCountCache = new Map()
+
+function countFileLines(file, size) {
+  if (!size) return 0
+  const buf = Buffer.alloc(64 * 1024)
+  const fd = openSync(file, "r")
+  let count = 0, pos = 0, last = 10
+  try {
+    while (pos < size) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos)
+      if (!n) break
+      for (let i = 0; i < n; i++) if (buf[i] === 10) count++
+      last = buf[n - 1]
+      pos += n
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return last === 10 ? count : count + 1
+}
+
+function totalLogLines(file, size, mtime) {
+  const key = `${file}\0${size}\0${mtime}`
+  let total = lineCountCache.get(key)
+  if (total == null) {
+    total = countFileLines(file, size)
+    lineCountCache.set(key, total)
+    if (lineCountCache.size > 32) lineCountCache.delete(lineCountCache.keys().next().value)
+  }
+  return total
+}
+
 function readTail(file, n) {
   try {
     if (!file || !existsSync(file)) return { error: "文件不存在" }
@@ -100,7 +132,7 @@ function readTail(file, n) {
     }
     const all = text.split(/\r?\n/).filter((l) => l.trim() !== "")
     const lines = all.slice(-n)
-    return { file, lines, total: all.length, size: st.size, mtime: st.mtimeMs }
+    return { file, lines, total: totalLogLines(file, st.size, st.mtimeMs), size: st.size, mtime: st.mtimeMs }
   } catch (e) {
     return { file, error: String(e && e.message).slice(0, 160) }
   }

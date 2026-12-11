@@ -16,7 +16,7 @@ const srv = { host: "logging.fixture.invalid", port: 2222, user: "fixture", pass
 const opts = { remotePort: 23426, localPort: 3425, startupTimeoutMs: 5000 }
 
 // Only local temporary files and short-lived fixture Python processes; no SSH or sockets.
-function harness({ realPython = false, inheritedEncoding = "cp936" } = {}) {
+function harness({ realPython = false, inheritedEncoding = "cp936", env = {} } = {}) {
   const root = fs.mkdtempSync(join(tmpdir(), "qoder-bridge-logging-"))
   const logFile = join(root, "bridge.log")
   const script = join(root, "gateway_bridge.py")
@@ -58,7 +58,7 @@ time.sleep(0.1)
     spawnSync: () => { throw new Error("Fixture must never inspect or stop an external process") },
     tmpdir: () => root, fileURLToPath: () => join(root, "bridge.mjs"),
     process: { platform: process.platform,
-      env: { ...process.env, QODER_SSH_PYTHON: python, PYTHONIOENCODING: inheritedEncoding },
+      env: { ...process.env, ...env, QODER_SSH_PYTHON: python, PYTHONIOENCODING: inheritedEncoding },
       kill: () => { throw new Error("Fixture must never signal an external process") } },
     setTimeout, clearTimeout, Buffer, console,
   })
@@ -202,6 +202,44 @@ test("decoded stderr is also available in the startup failure without replacemen
     assert.equal(result.running, false)
     assert.match(result.error, /缺少依赖：本地中文错误/)
     assert.doesNotMatch(result.error, /\uFFFD/)
+  } finally { h.cleanup() }
+})
+
+test("default logging throttles heartbeat, hides open lines, and keeps connection errors", async () => {
+  const h = harness({ env: { QODER_SSH_HEARTBEAT_LOG_MIN: "10", QODER_SSH_VERBOSE_LOG: "" } })
+  try {
+    const pending = h.start()
+    const child = h.children[0]
+    ready(child)
+    await pending
+    for (let minute = 1; minute <= 12; minute++) {
+      child.stdout.emit("data", Buffer.from(`  [alive] ${minute}min 连接=${minute} 下行=0KB 上行=0KB\n`))
+    }
+    child.stdout.emit("data", Buffer.from("  [open] cid=1 <- 127.0.0.1:1234\n"))
+    child.stdout.emit("data", Buffer.from("  [conn-error] cid=1 phase=read-response type=ConnectionResetError\n"))
+    await new Promise(resolve => setImmediate(resolve))
+    const relevant = h.lines().filter(line => /\[alive\]|\[open\]|\[conn-error\]/.test(line))
+    assert.deepEqual(relevant, [
+      "[bridge]   [alive] 1min 连接=1 下行=0KB 上行=0KB",
+      "[bridge]   [alive] 10min 连接=10 下行=0KB 上行=0KB",
+      "[bridge]   [conn-error] cid=1 phase=read-response type=ConnectionResetError",
+    ])
+  } finally { h.cleanup() }
+})
+
+test("log file rotates at the configured byte cap instead of growing without bound", async () => {
+  const h = harness({ env: { QODER_SSH_LOG_MAX_BYTES: "1024" } })
+  try {
+    const pending = h.start()
+    const child = h.children[0]
+    ready(child)
+    await pending
+    for (let i = 0; i < 8; i++) {
+      child.stdout.emit("data", Buffer.from(`${"x".repeat(300)}\n`))
+    }
+    assert.ok(fs.statSync(h.logFile).size <= 1024, `current log size: ${fs.statSync(h.logFile).size}`)
+    assert.ok(fs.existsSync(`${h.logFile}.1`), "rotated backup should exist")
+    assert.ok(fs.statSync(`${h.logFile}.1`).size <= 1024, "backup log should also be capped")
   } finally { h.cleanup() }
 })
 

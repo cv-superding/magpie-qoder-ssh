@@ -143,6 +143,8 @@ Plugins → Add a plugin → 选择本目录
 | `logFile` | 插件目录下的 `qoder-ssh-tunnel.log` | 隧道日志路径 |
 | `logLines` | `30` | 页面显示的尾部行数 |
 
+日志默认单文件上限 **256KB**，写满后自动轮转为 `.1`，不会无限增长；`[alive]` 心跳默认每 10 分钟保留一条，`[open]` 连接明细默认不写，连接错误始终保留。需要排查每个连接时，可设置环境变量 `QODER_SSH_VERBOSE_LOG=1` 打开 `[open]`；日志上限和心跳间隔可用 `QODER_SSH_LOG_MAX_BYTES`、`QODER_SSH_HEARTBEAT_LOG_MIN` 调整。
+
 注意日志路径必须是 magpie 进程有权限读写的目录。例如在容器/NAS 里，`/home/user/config` 这类目录可能只有宿主用户能访问，magpie 用户会报 `EACCES`；应放到 magpie 自己的配置目录下。
 
 ## 页面功能
